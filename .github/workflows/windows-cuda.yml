@@ -1,0 +1,86 @@
+name: windows-cuda
+
+# The Windows x64 CUDA build of 0.15.0, for NVIDIA GPUs of the Blackwell generation (sm_120, such as the GeForce RTX
+# 50 series) and the CPU. ggml, the CUDA runtime and the C runtime are linked in and OpenMP is off; cuBLAS has no
+# static library on Windows, so its two DLLs go beside speech.exe.
+# ggml's CUDA quantized products refuse the float32 activations speech.cpp asks for at its language models' FFN down
+# projections (0.11.3 on, and 0.15.0 keeps the same ggml); .github/patches/ggml-cuda-mmq-f32-activations.patch
+# quantizes them to Q8_1 as before.
+on:
+  push:
+    branches: [v0.15.0-windows]
+  workflow_dispatch:
+
+jobs:
+  windows-cuda:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    env:
+      CUDA_VERSION: 13.5.0
+      # The parts of the toolkit the build needs, from NVIDIA's redistributable archives, each checked by its SHA-256.
+      CUDA_PARTS: cuda_nvcc cuda_crt libnvvm cuda_cudart cccl libcublas cuda_profiler_api
+      CUDA_ARCHITECTURES: 120a-real
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install the CUDA toolkit
+        shell: pwsh
+        run: |
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $index = Invoke-RestMethod "$base/redistrib_$env:CUDA_VERSION.json"
+          $root = Join-Path $env:RUNNER_TEMP 'cuda'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          foreach ($part in $env:CUDA_PARTS -split ' ') {
+            $entry = $index.$part.'windows-x86_64'
+            if (-not $entry) { throw "redistrib_$env:CUDA_VERSION.json has no Windows x64 $part" }
+            $zip = Join-Path $env:RUNNER_TEMP "$part.zip"
+            curl.exe -fsSL -o $zip "$base/$($entry.relative_path)"
+            $sum = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+            if ($sum -ne $entry.sha256) { throw "$part has the SHA-256 $sum, not $($entry.sha256)" }
+            $out = Join-Path $env:RUNNER_TEMP $part
+            Expand-Archive $zip -DestinationPath $out
+            Copy-Item (Join-Path (Get-ChildItem $out -Directory | Select-Object -First 1).FullName '*') $root -Recurse -Force
+            Write-Output "$part $($entry.relative_path)"
+          }
+          Add-Content $env:GITHUB_ENV "CUDA_PATH=$root"
+          Add-Content $env:GITHUB_ENV "CUDA_ROOT_CMAKE=$($root -replace '\\', '/')"
+          Add-Content $env:GITHUB_PATH (Join-Path $root 'bin')
+          & (Join-Path $root 'bin\nvcc.exe') --version
+      - name: Install Ninja
+        run: choco install ninja -y --no-progress
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          git submodule update --init --depth 1 ggml || exit /b 1
+          git -C ggml apply ../.github/patches/ggml-cuda-mmq-f32-activations.patch || exit /b 1
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
+            -DGGML_CUDA=ON -DGGML_STATIC=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF ^
+            -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF -DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCHITECTURES% ^
+            "-DCUDAToolkit_ROOT=%CUDA_ROOT_CMAKE%" "-DCMAKE_CUDA_COMPILER=%CUDA_ROOT_CMAKE%/bin/nvcc.exe" || exit /b 1
+          cmake --build build --target speech-cli -j 4 || exit /b 1
+      - name: Package
+        shell: pwsh
+        run: |
+          $archive = "speech-$((Get-Content VERSION -TotalCount 1).Trim())-windows-x64-cuda-$env:CUDA_VERSION.zip"
+          New-Item -ItemType Directory package | Out-Null
+          Get-ChildItem build -Recurse -Filter speech.exe | Select-Object -First 1 | Copy-Item -Destination package/
+          # cuBLAS and the cuBLASLt it loads; the CUDA runtime is linked in.
+          Get-ChildItem $env:CUDA_PATH -Recurse -Include 'cublas64_*.dll', 'cublasLt64_*.dll' | Copy-Item -Destination package/
+          # The CUDA toolkit's license, which lets these DLLs be shipped with a program.
+          Get-ChildItem (Join-Path $env:RUNNER_TEMP 'libcublas') -Recurse -Filter 'LICENSE*' | Select-Object -First 1 | Copy-Item -Destination package/CUDA-LICENSE.txt
+          Get-ChildItem package | ForEach-Object { "{0} {1} {2}" -f $_.Name, $_.Length, (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower() }
+          Compress-Archive -Path package/* -DestinationPath $archive
+          Add-Content $env:GITHUB_ENV "ARCHIVE=$archive"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: speech-windows-x64-cuda
+          path: ${{ env.ARCHIVE }}
+          retention-days: 7
+      # Only Windows itself, the NVIDIA driver's nvcuda.dll and the cuBLAS DLLs beside it may be loaded.
+      - name: Check what the program loads
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" >nul
+          dumpbin /dependents package\speech.exe > dependents.txt
+          type dependents.txt
+          powershell -NoProfile -Command "$allowed = 'ADVAPI32.dll','KERNEL32.dll','SHELL32.dll','WS2_32.dll','nvcuda.dll'; $found = Select-String -Path dependents.txt -Pattern '^\s+(\S+\.dll)\s*$' | ForEach-Object { $_.Matches[0].Groups[1].Value }; $other = $found | Where-Object { $allowed -notcontains $_ -and $_ -notmatch '^cublas(Lt)?64_\d+\.dll$' }; if ($other) { Write-Error ('speech.exe also loads ' + ($other -join ', ')); exit 1 }"

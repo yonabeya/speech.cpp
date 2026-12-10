@@ -1,0 +1,17 @@
+diff --git a/src/ggml-cuda/mmq.cu b/src/ggml-cuda/mmq.cu
+index 46efdfe..dd8b0f8 100644
+--- a/src/ggml-cuda/mmq.cu
++++ b/src/ggml-cuda/mmq.cu
+@@ -120,6 +120,12 @@ static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_tensor * src0, const ggm
+     ggml_prec prec = prec_env;
+     if (prec == GGML_PREC_UNDEFINED) {
+         prec = (ggml_prec) ggml_get_op_params_i32(dst, 3);
++        // speech.cpp asks for float32 activations (ggml_prec_set_src(GGML_PREC_F32)) where they pass half precision's
++        // 65504, at the FFN down projections of its language models. Q8_1 keeps that range in its scale, a half per 32
++        // values (up to 65504 * 127), so these products quantize their activations to Q8_1 as they did before the request.
++        if (prec == GGML_PREC_F32) {
++            prec = GGML_PREC_UNDEFINED;
++        }
+     }
+ 
+     // Q4 only for the FP4 types on Blackwell
